@@ -1,6 +1,9 @@
 //! buddy-storage: Local SQLite persistence with versioned migrations and memory repositories.
 
-use buddy_agent::{AgentTask, Responsibility, TaskCheckpoint, TaskPriority, TaskStatus};
+use buddy_agent::{
+    AgentTask, MisfirePolicy, Responsibility, ScheduleOccurrence, ScheduleStatus, ScheduleType,
+    TaskCheckpoint, TaskPriority, TaskSchedule, TaskStatus,
+};
 use buddy_core::{BehaviorRule, BuddyIdentity};
 use buddy_memory::{Memory, MemoryMetadata, MemorySource, MemoryStatus, MemoryType};
 use rusqlite::{params, Connection};
@@ -119,6 +122,36 @@ const MIGRATIONS: &[(i32, &str)] = &[(
         state_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
     );
+    "#,
+),
+(
+    4,
+    r#"
+    CREATE TABLE IF NOT EXISTS task_schedules (
+        id TEXT PRIMARY KEY,
+        responsibility_id TEXT REFERENCES responsibilities(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        schedule_type TEXT NOT NULL,
+        interval_seconds INTEGER NOT NULL DEFAULT 0,
+        timezone TEXT NOT NULL,
+        next_run_at INTEGER NOT NULL,
+        misfire_policy TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS schedule_occurrences (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,
+        scheduled_for INTEGER NOT NULL,
+        created_task_id TEXT,
+        status TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(schedule_id, scheduled_for)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_schedules_due ON task_schedules(status, next_run_at);
     "#,
 )];
 
@@ -611,6 +644,103 @@ impl Storage {
             Ok(None)
         }
     }
+
+    // --- Task Schedules & Occurrences (M7.7) ---
+    pub fn upsert_schedule(&self, s: &TaskSchedule) -> Result<(), StorageError> {
+        buddy_agent::validate_schedule(s)
+            .map_err(|e| StorageError::Validation(e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO task_schedules (id, responsibility_id, title, schedule_type, interval_seconds, timezone, next_run_at, misfire_policy, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               schedule_type = excluded.schedule_type,
+               interval_seconds = excluded.interval_seconds,
+               timezone = excluded.timezone,
+               next_run_at = excluded.next_run_at,
+               misfire_policy = excluded.misfire_policy,
+               status = excluded.status,
+               updated_at = excluded.updated_at",
+            params![
+                s.id,
+                s.responsibility_id,
+                s.title,
+                s.schedule_type.as_str(),
+                s.interval_seconds as i64,
+                s.timezone,
+                s.next_run_at as i64,
+                s.misfire_policy.as_str(),
+                s.status.as_str(),
+                s.created_at as i64,
+                s.updated_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_due_schedules(&self, now_utc: u64) -> Result<Vec<TaskSchedule>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, responsibility_id, title, schedule_type, interval_seconds, timezone, next_run_at, misfire_policy, status, created_at, updated_at
+             FROM task_schedules
+             WHERE status = 'active' AND next_run_at <= ?1
+             ORDER BY next_run_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now_utc as i64], |row| {
+            let st_s: String = row.get(3)?;
+            let mp_s: String = row.get(7)?;
+            let status_s: String = row.get(8)?;
+            Ok(TaskSchedule {
+                id: row.get(0)?,
+                responsibility_id: row.get(1)?,
+                title: row.get(2)?,
+                schedule_type: ScheduleType::from_str(&st_s).unwrap_or(ScheduleType::Once),
+                interval_seconds: row.get::<_, i64>(4)? as u64,
+                timezone: row.get(5)?,
+                next_run_at: row.get::<_, i64>(6)? as u64,
+                misfire_policy: MisfirePolicy::from_str(&mp_s).unwrap_or(MisfirePolicy::RunOnce),
+                status: ScheduleStatus::from_str(&status_s).unwrap_or(ScheduleStatus::Active),
+                created_at: row.get::<_, i64>(9)? as u64,
+                updated_at: row.get::<_, i64>(10)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_occurrence_and_advance(
+        &mut self,
+        occ: &ScheduleOccurrence,
+        next_run_at: Option<u64>,
+        new_status: ScheduleStatus,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO schedule_occurrences (id, schedule_id, scheduled_for, created_task_id, status, attempt_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                occ.id,
+                occ.schedule_id,
+                occ.scheduled_for as i64,
+                occ.created_task_id,
+                occ.status,
+                occ.attempt_count as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                occ.schedule_id,
+                next_run_at.unwrap_or(occ.scheduled_for) as i64,
+                new_status.as_str(),
+                occ.scheduled_for as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -623,10 +753,10 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         Storage::run_migrations(&mut conn).unwrap();
         let v1: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(v1, 3);
+        assert_eq!(v1, 4);
         Storage::run_migrations(&mut conn).unwrap();
         let v2: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(v2, 3);
+        assert_eq!(v2, 4);
     }
 
     #[test]
@@ -789,7 +919,7 @@ mod tests {
     #[test]
     fn identity_and_behavior_rules_persist() {
         let storage = Storage::open_in_memory().unwrap();
-        assert_eq!(storage.user_version().unwrap(), 3);
+        assert_eq!(storage.user_version().unwrap(), 4);
 
         let mut id = BuddyIdentity::default();
         id.communication_style = "technical".into();
@@ -813,7 +943,7 @@ mod tests {
     #[test]
     fn responsibility_task_and_checkpoint_persist() {
         let storage = Storage::open_in_memory().unwrap();
-        assert_eq!(storage.user_version().unwrap(), 3);
+        assert_eq!(storage.user_version().unwrap(), 4);
 
         storage
             .upsert_responsibility(&Responsibility {
@@ -853,5 +983,48 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         let cp = storage.get_checkpoint("task-1").unwrap().unwrap();
         assert_eq!(cp.step_index, 2);
+    }
+
+    #[test]
+    fn schedule_and_unique_occurrence_persist() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.user_version().unwrap(), 4);
+
+        let sched = TaskSchedule {
+            id: "sch-1".into(),
+            responsibility_id: None,
+            title: "Daily summary".into(),
+            schedule_type: ScheduleType::Daily,
+            interval_seconds: 86400,
+            timezone: "Asia/Kolkata".into(),
+            next_run_at: 1000,
+            misfire_policy: MisfirePolicy::RunOnce,
+            status: ScheduleStatus::Active,
+            created_at: 900,
+            updated_at: 900,
+        };
+        storage.upsert_schedule(&sched).unwrap();
+        assert_eq!(storage.list_due_schedules(1000).unwrap().len(), 1);
+
+        let occ = ScheduleOccurrence {
+            id: "occ-1".into(),
+            schedule_id: "sch-1".into(),
+            scheduled_for: 1000,
+            created_task_id: Some("task-sch-1".into()),
+            status: "pending".into(),
+            attempt_count: 0,
+        };
+        storage
+            .record_occurrence_and_advance(&occ, Some(87400), ScheduleStatus::Active)
+            .unwrap();
+
+        // Duplicate (schedule_id, scheduled_for) must fail
+        let dup_occ = ScheduleOccurrence { id: "occ-dup".into(), ..occ };
+        assert!(storage
+            .record_occurrence_and_advance(&dup_occ, Some(87400), ScheduleStatus::Active)
+            .is_err());
+
+        // No longer due at 1000
+        assert!(storage.list_due_schedules(1000).unwrap().is_empty());
     }
 }

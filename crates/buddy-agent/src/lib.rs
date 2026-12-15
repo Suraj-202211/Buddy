@@ -693,6 +693,25 @@ mod tests {
             RetryDecision::DoNotRetry { .. }
         ));
     }
+
+    #[test]
+    fn schedule_recurrence_computes_next_run_and_validates() {
+        let sched = TaskSchedule {
+            id: "sch-1".into(),
+            responsibility_id: None,
+            title: "Daily check".into(),
+            schedule_type: ScheduleType::Daily,
+            interval_seconds: 86400,
+            timezone: "Asia/Kolkata".into(),
+            next_run_at: 1000,
+            misfire_policy: MisfirePolicy::RunOnce,
+            status: ScheduleStatus::Active,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        assert!(validate_schedule(&sched).is_ok());
+        assert_eq!(compute_next_run_at(&sched, 1000), Some(87400));
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1311,5 +1330,136 @@ pub fn decide_retry(
                 reason: format!("Non-retryable failure category: {category:?}"),
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleType {
+    Once,
+    Interval,
+    Daily,
+    Weekly,
+}
+
+impl ScheduleType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScheduleType::Once => "once",
+            ScheduleType::Interval => "interval",
+            ScheduleType::Daily => "daily",
+            ScheduleType::Weekly => "weekly",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "once" => Some(ScheduleType::Once),
+            "interval" => Some(ScheduleType::Interval),
+            "daily" => Some(ScheduleType::Daily),
+            "weekly" => Some(ScheduleType::Weekly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MisfirePolicy {
+    Skip,
+    RunOnce,
+    BoundedCatchUp,
+}
+
+impl MisfirePolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MisfirePolicy::Skip => "skip",
+            MisfirePolicy::RunOnce => "run_once",
+            MisfirePolicy::BoundedCatchUp => "bounded_catch_up",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "skip" => Some(MisfirePolicy::Skip),
+            "run_once" => Some(MisfirePolicy::RunOnce),
+            "bounded_catch_up" => Some(MisfirePolicy::BoundedCatchUp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleStatus {
+    Active,
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+impl ScheduleStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScheduleStatus::Active => "active",
+            ScheduleStatus::Paused => "paused",
+            ScheduleStatus::Completed => "completed",
+            ScheduleStatus::Cancelled => "cancelled",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "active" => Some(ScheduleStatus::Active),
+            "paused" => Some(ScheduleStatus::Paused),
+            "completed" => Some(ScheduleStatus::Completed),
+            "cancelled" => Some(ScheduleStatus::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSchedule {
+    pub id: String,
+    pub responsibility_id: Option<String>,
+    pub title: String,
+    pub schedule_type: ScheduleType,
+    pub interval_seconds: u64,
+    pub timezone: String,
+    pub next_run_at: u64,
+    pub misfire_policy: MisfirePolicy,
+    pub status: ScheduleStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleOccurrence {
+    pub id: String,
+    pub schedule_id: String,
+    pub scheduled_for: u64,
+    pub created_task_id: Option<String>,
+    pub status: String,
+    pub attempt_count: u32,
+}
+
+pub fn validate_schedule(s: &TaskSchedule) -> Result<(), &'static str> {
+    if s.id.trim().is_empty() || s.title.trim().is_empty() {
+        return Err("Schedule id and title cannot be empty");
+    }
+    if s.timezone.trim().is_empty() {
+        return Err("Timezone cannot be empty");
+    }
+    if s.schedule_type == ScheduleType::Interval && s.interval_seconds == 0 {
+        return Err("Interval schedule must have interval_seconds > 0");
+    }
+    Ok(())
+}
+
+pub fn compute_next_run_at(s: &TaskSchedule, from_utc: u64) -> Option<u64> {
+    match s.schedule_type {
+        ScheduleType::Once => None,
+        ScheduleType::Interval => Some(from_utc + s.interval_seconds.max(1)),
+        ScheduleType::Daily => Some(from_utc + 86_400),
+        ScheduleType::Weekly => Some(from_utc + 604_800),
     }
 }
