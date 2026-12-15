@@ -653,6 +653,46 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn retry_policy_retries_transient_within_bounds_and_blocks_permanent() {
+        let perms = buddy_security::PermissionManager::new();
+        let policy = RetryPolicy { max_retries: 2, backoff_ms: 100 };
+
+        assert_eq!(
+            decide_retry(FailureCategory::Transient, 0, &policy, &perms),
+            RetryDecision::Retry { delay_ms: 100 }
+        );
+        assert_eq!(
+            decide_retry(FailureCategory::Transient, 2, &policy, &perms),
+            RetryDecision::DoNotRetry { reason: "Max retries reached".into() }
+        );
+        assert!(matches!(
+            decide_retry(FailureCategory::Permanent, 0, &policy, &perms),
+            RetryDecision::DoNotRetry { .. }
+        ));
+    }
+
+    #[test]
+    fn retry_policy_blocks_uncertain_and_emergency_pause() {
+        let perms = buddy_security::PermissionManager::new();
+        let policy = RetryPolicy { max_retries: 3, backoff_ms: 50 };
+
+        assert!(matches!(
+            decide_retry(FailureCategory::Uncertain, 0, &policy, &perms),
+            RetryDecision::RequireReconciliation { .. }
+        ));
+        assert_eq!(
+            decide_retry(FailureCategory::ApprovalRequired, 0, &policy, &perms),
+            RetryDecision::AwaitApproval
+        );
+
+        perms.set_emergency_pause(true, "user");
+        assert!(matches!(
+            decide_retry(FailureCategory::Transient, 0, &policy, &perms),
+            RetryDecision::DoNotRetry { .. }
+        ));
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1209,4 +1249,67 @@ pub fn execute_bounded_collaboration(
         handoff_count,
         outcomes,
     })
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    Transient,
+    Permanent,
+    ApprovalRequired,
+    Uncertain,
+    Cancelled,
+    PolicyBlocked,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub backoff_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryDecision {
+    Retry { delay_ms: u64 },
+    DoNotRetry { reason: String },
+    RequireReconciliation { reason: String },
+    AwaitApproval,
+}
+
+/// M7.6 Failure Handling & Retry Policy:
+/// Enforces Emergency Pause, bounded retries, and prevents blind retries of uncertain outcomes.
+pub fn decide_retry(
+    category: FailureCategory,
+    attempt: u32,
+    policy: &RetryPolicy,
+    perms: &buddy_security::PermissionManager,
+) -> RetryDecision {
+    if perms.is_paused() {
+        return RetryDecision::DoNotRetry {
+            reason: "Emergency Pause is active".into(),
+        };
+    }
+    match category {
+        FailureCategory::Transient => {
+            if attempt < policy.max_retries {
+                RetryDecision::Retry {
+                    delay_ms: policy.backoff_ms * (attempt as u64 + 1),
+                }
+            } else {
+                RetryDecision::DoNotRetry {
+                    reason: "Max retries reached".into(),
+                }
+            }
+        }
+        FailureCategory::Uncertain => RetryDecision::RequireReconciliation {
+            reason: "Uncertain external outcome; reconciliation required before retry".into(),
+        },
+        FailureCategory::ApprovalRequired => RetryDecision::AwaitApproval,
+        FailureCategory::Permanent | FailureCategory::Cancelled | FailureCategory::PolicyBlocked => {
+            RetryDecision::DoNotRetry {
+                reason: format!("Non-retryable failure category: {category:?}"),
+            }
+        }
+    }
 }
