@@ -1,7 +1,10 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Square, X } from "lucide-react";
+import { Minus, Moon, Square, Sun, X } from "lucide-react";
+import { useBuddy } from "../context/BuddyContext";
 
 export function TitleBar() {
+  const { theme, toggleTheme } = useBuddy();
+
   const handleMinimize = () => {
     try {
       getCurrentWindow().minimize();
@@ -31,9 +34,17 @@ export function TitleBar() {
       <div className="titlebar-left" data-tauri-drag-region>
         <div className="titlebar-logo">B</div>
         <span className="titlebar-title">BUDDY</span>
-        <span className="titlebar-badge">M2.1 Workstation</span>
+        <span className="titlebar-badge">Personal AI</span>
       </div>
       <div className="titlebar-controls">
+        <button
+          className="win-btn"
+          onClick={toggleTheme}
+          title={theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme"}
+          aria-label="Toggle theme"
+        >
+          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
         <button className="win-btn" onClick={handleMinimize} aria-label="Minimize">
           <Minus size={14} />
         </button>

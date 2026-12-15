@@ -21,6 +21,8 @@ interface BuddyContextValue {
   setActiveScreen: (screen: ScreenId) => void;
   sidebarCollapsed: boolean;
   setSidebarCollapsed: (v: boolean) => void;
+  theme: "dark" | "light";
+  toggleTheme: () => void;
   paletteOpen: boolean;
   setPaletteOpen: (v: boolean) => void;
   settings: BuddySettings;
@@ -135,8 +137,43 @@ const INITIAL_ACTIVITIES: ActivityEvent[] = [
 
 export function BuddyProvider({ children }: { children: React.ReactNode }) {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
-  const [activeScreen, setActiveScreen] = useState<ScreenId>("overview");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeScreen, setActiveScreen] = useState<ScreenId>("chat");
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("buddy.sidebarCollapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try {
+      return localStorage.getItem("buddy.theme") === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("buddy.theme", theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const setSidebarCollapsed = useCallback((v: boolean) => {
+    setSidebarCollapsedState(v);
+    try {
+      localStorage.setItem("buddy.sidebarCollapsed", String(v));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
+  }, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settings, setSettings] = useState<BuddySettings>({
     provider: "local",
@@ -540,6 +577,8 @@ export function BuddyProvider({ children }: { children: React.ReactNode }) {
         setActiveScreen,
         sidebarCollapsed,
         setSidebarCollapsed,
+        theme,
+        toggleTheme,
         paletteOpen,
         setPaletteOpen,
         settings,
