@@ -1,0 +1,12 @@
+[package]
+name = "buddy-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+buddy-agent = { path = "../buddy-agent" }
+buddy-core = { path = "../buddy-core" }
+buddy-memory = { path = "../buddy-memory" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = { workspace = true }

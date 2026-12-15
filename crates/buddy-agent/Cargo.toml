@@ -1,0 +1,12 @@
+[package]
+name = "buddy-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+buddy-memory = { path = "../buddy-memory" }
+buddy-security = { path = "../buddy-security" }
+buddy-tools = { path = "../buddy-tools" }
+serde = { workspace = true }
+serde_json = { workspace = true }

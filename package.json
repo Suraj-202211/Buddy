@@ -1,0 +1,15 @@
+{
+  "name": "buddy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BUDDY — Your Personal AI Assistant",
+  "scripts": {
+    "dev": "pnpm --filter @buddy/desktop dev",
+    "build": "pnpm --filter @buddy/desktop build"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}
