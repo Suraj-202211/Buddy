@@ -741,6 +741,40 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+
+    /// M7.7.3: Recovers pending occurrences that were persisted before a crash/restart.
+    pub fn list_pending_occurrences(&self) -> Result<Vec<ScheduleOccurrence>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, schedule_id, scheduled_for, created_task_id, status, attempt_count
+             FROM schedule_occurrences WHERE status = 'pending' ORDER BY scheduled_for ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ScheduleOccurrence {
+                id: row.get(0)?,
+                schedule_id: row.get(1)?,
+                scheduled_for: row.get::<_, i64>(2)? as u64,
+                created_task_id: row.get(3)?,
+                status: row.get(4)?,
+                attempt_count: row.get::<_, i64>(5)? as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// M7.7.3: Idempotently transitions a `pending` occurrence to `enqueued` with its task ID.
+    pub fn mark_occurrence_enqueued(&self, occ_id: &str, task_id: &str) -> Result<bool, StorageError> {
+        let affected = self.conn.execute(
+            "UPDATE schedule_occurrences
+             SET status = 'enqueued', created_task_id = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![occ_id, task_id],
+        )?;
+        Ok(affected > 0)
+    }
 }
 
 #[cfg(test)]
@@ -1026,5 +1060,46 @@ mod tests {
 
         // No longer due at 1000
         assert!(storage.list_due_schedules(1000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_occurrence_recovers_and_marks_enqueued() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_schedule(&TaskSchedule {
+                id: "sch-rec".into(),
+                responsibility_id: None,
+                title: "Recoverable".into(),
+                schedule_type: ScheduleType::Once,
+                interval_seconds: 0,
+                timezone: "UTC".into(),
+                next_run_at: 500,
+                misfire_policy: MisfirePolicy::RunOnce,
+                status: ScheduleStatus::Active,
+                created_at: 400,
+                updated_at: 400,
+            })
+            .unwrap();
+
+        let occ = ScheduleOccurrence {
+            id: "occ-rec".into(),
+            schedule_id: "sch-rec".into(),
+            scheduled_for: 500,
+            created_task_id: None,
+            status: "pending".into(),
+            attempt_count: 0,
+        };
+        storage
+            .record_occurrence_and_advance(&occ, None, ScheduleStatus::Completed)
+            .unwrap();
+
+        let pending = storage.list_pending_occurrences().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "occ-rec");
+
+        // Idempotent transition: succeeds once, second call returns false
+        assert!(storage.mark_occurrence_enqueued("occ-rec", "task-rec-1").unwrap());
+        assert!(!storage.mark_occurrence_enqueued("occ-rec", "task-rec-2").unwrap());
+        assert!(storage.list_pending_occurrences().unwrap().is_empty());
     }
 }
