@@ -8,5 +8,7 @@ license.workspace = true
 buddy-agent = { path = "../buddy-agent" }
 buddy-core = { path = "../buddy-core" }
 buddy-memory = { path = "../buddy-memory" }
+buddy-security = { path = "../buddy-security" }
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

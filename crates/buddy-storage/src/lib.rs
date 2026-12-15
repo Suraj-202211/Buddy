@@ -1,8 +1,9 @@
 //! buddy-storage: Local SQLite persistence with versioned migrations and memory repositories.
 
 use buddy_agent::{
-    AgentTask, MisfirePolicy, Responsibility, ScheduleOccurrence, ScheduleStatus, ScheduleType,
-    TaskCheckpoint, TaskPriority, TaskSchedule, TaskStatus,
+    apply_misfire_policy, AgentRole, AgentTask, BackgroundWorker, MisfirePolicy, Responsibility,
+    ScheduleOccurrence, ScheduleStatus, ScheduleType, TaskCheckpoint, TaskPriority, TaskSchedule,
+    TaskStatus, UnifiedPipelineRequest,
 };
 use buddy_core::{BehaviorRule, BuddyIdentity};
 use buddy_memory::{Memory, MemoryMetadata, MemorySource, MemoryStatus, MemoryType};
@@ -729,17 +730,101 @@ impl Storage {
                 occ.attempt_count as i64,
             ],
         )?;
-        tx.execute(
-            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+        let affected = tx.execute(
+            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4
+             WHERE id = ?1 AND status = 'active' AND next_run_at = ?5",
             params![
                 occ.schedule_id,
                 next_run_at.unwrap_or(occ.scheduled_for) as i64,
                 new_status.as_str(),
                 occ.scheduled_for as i64,
+                occ.scheduled_for as i64,
             ],
         )?;
+        if affected != 1 {
+            return Err(StorageError::Validation(
+                "Schedule advancement failed: concurrent modification or inactive schedule".into(),
+            ));
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// M7.7.5: Recovers pending occurrences and dispatches due schedules into BackgroundWorker.
+    pub fn run_scheduler_tick(
+        &mut self,
+        now_utc: u64,
+        worker: &BackgroundWorker,
+    ) -> Result<usize, StorageError> {
+        let mut enqueued = 0usize;
+
+        for occ in self.list_pending_occurrences()? {
+            let task_id = occ
+                .created_task_id
+                .clone()
+                .unwrap_or_else(|| format!("task-{}", occ.id));
+            let req = UnifiedPipelineRequest {
+                task_id: task_id.clone(),
+                role: AgentRole::Research,
+                parent_read_only: true,
+                query: "scheduled".into(),
+                project_id: None,
+                tool_name: "get_current_time".into(),
+                tool_args: serde_json::json!({}),
+                approval_id: None,
+                session_approvals: vec![],
+            };
+            if worker.enqueue(req).is_ok() && self.mark_occurrence_enqueued(&occ.id, &task_id)? {
+                enqueued += 1;
+            }
+        }
+
+        for sched in self.list_due_schedules(now_utc)? {
+            let (should_fire, next_run) = apply_misfire_policy(&sched, now_utc);
+            let new_status = if sched.schedule_type == ScheduleType::Once {
+                ScheduleStatus::Completed
+            } else {
+                ScheduleStatus::Active
+            };
+            let occ_id = format!("occ-{}-{}", sched.id, sched.next_run_at);
+            let task_id = format!("task-{}-{}", sched.id, sched.next_run_at);
+            let occ = ScheduleOccurrence {
+                id: occ_id.clone(),
+                schedule_id: sched.id.clone(),
+                scheduled_for: sched.next_run_at,
+                created_task_id: Some(task_id.clone()),
+                status: if should_fire { "pending" } else { "skipped" }.into(),
+                attempt_count: 0,
+            };
+            let task = AgentTask {
+                id: task_id.clone(),
+                responsibility_id: sched.responsibility_id.clone(),
+                title: sched.title.clone(),
+                status: TaskStatus::Pending,
+                priority: TaskPriority::Medium,
+                created_at: now_utc,
+                updated_at: now_utc,
+            };
+            self.record_occurrence_with_task_and_advance(&occ, &task, next_run, new_status)?;
+            if should_fire {
+                let req = UnifiedPipelineRequest {
+                    task_id: task_id.clone(),
+                    role: AgentRole::Research,
+                    parent_read_only: true,
+                    query: sched.title.clone(),
+                    project_id: None,
+                    tool_name: "get_current_time".into(),
+                    tool_args: serde_json::json!({}),
+                    approval_id: None,
+                    session_approvals: vec![],
+                };
+                if worker.enqueue(req).is_ok() && self.mark_occurrence_enqueued(&occ_id, &task_id)? {
+                    enqueued += 1;
+                }
+            }
+        }
+
+        Ok(enqueued)
     }
 
     /// M7.7.3: Recovers pending occurrences that were persisted before a crash/restart.
@@ -810,15 +895,22 @@ impl Storage {
                 occ.attempt_count as i64,
             ],
         )?;
-        tx.execute(
-            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+        let affected = tx.execute(
+            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4
+             WHERE id = ?1 AND status = 'active' AND next_run_at = ?5",
             params![
                 occ.schedule_id,
                 next_run_at.unwrap_or(occ.scheduled_for) as i64,
                 new_status.as_str(),
                 occ.scheduled_for as i64,
+                occ.scheduled_for as i64,
             ],
         )?;
+        if affected != 1 {
+            return Err(StorageError::Validation(
+                "Schedule advancement failed: concurrent modification or inactive schedule".into(),
+            ));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1197,5 +1289,38 @@ mod tests {
         assert!(storage
             .record_occurrence_with_task_and_advance(&occ2, &task2, Some(160), ScheduleStatus::Active)
             .is_err());
+    }
+
+    #[test]
+    fn scheduler_tick_recovers_and_enqueues_through_unified_pipeline() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let worker = BackgroundWorker::new(16);
+        let rt = buddy_agent::AgentRuntime::new();
+        let orch = buddy_agent::AgentOrchestrator::default();
+        let perms = buddy_security::PermissionManager::new();
+        let store = buddy_security::ApprovalStore::new();
+
+        storage
+            .upsert_schedule(&TaskSchedule {
+                id: "sch-tick".into(),
+                responsibility_id: None,
+                title: "Tick test".into(),
+                schedule_type: ScheduleType::Once,
+                interval_seconds: 0,
+                timezone: "UTC".into(),
+                next_run_at: 100,
+                misfire_policy: MisfirePolicy::RunOnce,
+                status: ScheduleStatus::Active,
+                created_at: 50,
+                updated_at: 50,
+            })
+            .unwrap();
+
+        let count = storage.run_scheduler_tick(150, &worker).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(worker.pending_count(), 1);
+
+        let outcome = worker.process_next(&rt, &orch, &perms, &store, vec![]).unwrap().unwrap();
+        assert_eq!(outcome.tool_result.status, "completed");
     }
 }
