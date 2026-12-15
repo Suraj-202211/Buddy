@@ -1077,6 +1077,9 @@ impl BackgroundWorker {
         let Ok(mut q) = self.queue.lock() else {
             return Err("Worker queue lock poisoned");
         };
+        if q.iter().any(|r| r.task_id == req.task_id) {
+            return Ok(());
+        }
         if q.len() >= self.max_queue_size {
             return Err("Worker queue is full");
         }

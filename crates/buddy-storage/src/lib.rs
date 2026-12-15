@@ -831,11 +831,11 @@ impl Storage {
         Ok(enqueued)
     }
 
-    /// M7.7.3: Recovers pending occurrences that were persisted before a crash/restart.
+    /// M7.7.3 / M7.7.7: Recovers `pending` and undispatched `enqueued` occurrences after a crash/restart.
     pub fn list_pending_occurrences(&self) -> Result<Vec<ScheduleOccurrence>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, schedule_id, scheduled_for, created_task_id, status, attempt_count
-             FROM schedule_occurrences WHERE status = 'pending' ORDER BY scheduled_for ASC",
+             FROM schedule_occurrences WHERE status IN ('pending', 'enqueued') ORDER BY scheduled_for ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ScheduleOccurrence {
@@ -1243,7 +1243,8 @@ mod tests {
         // Idempotent transition: succeeds once, second call returns false
         assert!(storage.mark_occurrence_enqueued("occ-rec", "task-rec-1").unwrap());
         assert!(!storage.mark_occurrence_enqueued("occ-rec", "task-rec-2").unwrap());
-        assert!(storage.list_pending_occurrences().unwrap().is_empty());
+        // Still recoverable until completed/running
+        assert_eq!(storage.list_pending_occurrences().unwrap().len(), 1);
     }
 
     #[test]
