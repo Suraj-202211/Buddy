@@ -774,8 +774,10 @@ impl Storage {
                 approval_id: None,
                 session_approvals: vec![],
             };
-            if worker.enqueue(req).is_ok() && self.mark_occurrence_enqueued(&occ.id, &task_id)? {
-                enqueued += 1;
+            if self.mark_occurrence_enqueued(&occ.id, &task_id)? {
+                if worker.enqueue(req).is_ok() {
+                    enqueued += 1;
+                }
             }
         }
 
@@ -818,8 +820,10 @@ impl Storage {
                     approval_id: None,
                     session_approvals: vec![],
                 };
-                if worker.enqueue(req).is_ok() && self.mark_occurrence_enqueued(&occ_id, &task_id)? {
-                    enqueued += 1;
+                if self.mark_occurrence_enqueued(&occ_id, &task_id)? {
+                    if worker.enqueue(req).is_ok() {
+                        enqueued += 1;
+                    }
                 }
             }
         }
@@ -1322,5 +1326,71 @@ mod tests {
 
         let outcome = worker.process_next(&rt, &orch, &perms, &store, vec![]).unwrap().unwrap();
         assert_eq!(outcome.tool_result.status, "completed");
+    }
+
+    #[test]
+    fn file_backed_scheduler_restart_recovery_and_no_duplicates() {
+        let db_path = std::env::temp_dir().join(format!("buddy_m776_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+
+        // Process 1: schedule becomes due and occurrence is persisted as `pending`, then crashes
+        {
+            let mut storage = Storage::open(&db_path).unwrap();
+            storage
+                .upsert_schedule(&TaskSchedule {
+                    id: "sch-crash".into(),
+                    responsibility_id: None,
+                    title: "Crash recovery".into(),
+                    schedule_type: ScheduleType::Once,
+                    interval_seconds: 0,
+                    timezone: "UTC".into(),
+                    next_run_at: 100,
+                    misfire_policy: MisfirePolicy::RunOnce,
+                    status: ScheduleStatus::Active,
+                    created_at: 50,
+                    updated_at: 50,
+                })
+                .unwrap();
+
+            let occ = ScheduleOccurrence {
+                id: "occ-crash-1".into(),
+                schedule_id: "sch-crash".into(),
+                scheduled_for: 100,
+                created_task_id: Some("task-crash-1".into()),
+                status: "pending".into(),
+                attempt_count: 0,
+            };
+            let task = AgentTask {
+                id: "task-crash-1".into(),
+                responsibility_id: None,
+                title: "Crash recovery".into(),
+                status: TaskStatus::Pending,
+                priority: TaskPriority::Medium,
+                created_at: 100,
+                updated_at: 100,
+            };
+            storage
+                .record_occurrence_with_task_and_advance(&occ, &task, None, ScheduleStatus::Completed)
+                .unwrap();
+        }
+
+        // Process 2: reopen DB, recover pending occurrence, execute once, and verify no duplicate
+        {
+            let mut storage = Storage::open(&db_path).unwrap();
+            let worker = BackgroundWorker::new(16);
+            let rt = buddy_agent::AgentRuntime::new();
+            let orch = buddy_agent::AgentOrchestrator::default();
+            let perms = buddy_security::PermissionManager::new();
+            let store = buddy_security::ApprovalStore::new();
+
+            assert_eq!(storage.run_scheduler_tick(200, &worker).unwrap(), 1);
+            assert_eq!(storage.run_scheduler_tick(201, &worker).unwrap(), 0);
+
+            let outcome = worker.process_next(&rt, &orch, &perms, &store, vec![]).unwrap().unwrap();
+            assert_eq!(outcome.task_id, "task-crash-1");
+            assert_eq!(outcome.tool_result.status, "completed");
+        }
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }
