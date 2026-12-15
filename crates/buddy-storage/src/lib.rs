@@ -775,6 +775,53 @@ impl Storage {
         )?;
         Ok(affected > 0)
     }
+
+    /// M7.7.4: Atomically creates the AgentTask, records the ScheduleOccurrence, and advances the schedule.
+    pub fn record_occurrence_with_task_and_advance(
+        &mut self,
+        occ: &ScheduleOccurrence,
+        task: &AgentTask,
+        next_run_at: Option<u64>,
+        new_status: ScheduleStatus,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO agent_tasks (id, responsibility_id, title, status, priority, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                task.id,
+                task.responsibility_id,
+                task.title,
+                task.status.as_str(),
+                task.priority.as_str(),
+                task.created_at as i64,
+                task.updated_at as i64,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO schedule_occurrences (id, schedule_id, scheduled_for, created_task_id, status, attempt_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                occ.id,
+                occ.schedule_id,
+                occ.scheduled_for as i64,
+                Some(task.id.clone()),
+                occ.status,
+                occ.attempt_count as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE task_schedules SET next_run_at = ?2, status = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                occ.schedule_id,
+                next_run_at.unwrap_or(occ.scheduled_for) as i64,
+                new_status.as_str(),
+                occ.scheduled_for as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1101,5 +1148,54 @@ mod tests {
         assert!(storage.mark_occurrence_enqueued("occ-rec", "task-rec-1").unwrap());
         assert!(!storage.mark_occurrence_enqueued("occ-rec", "task-rec-2").unwrap());
         assert!(storage.list_pending_occurrences().unwrap().is_empty());
+    }
+
+    #[test]
+    fn atomic_occurrence_and_task_creation_prevents_duplicates() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_schedule(&TaskSchedule {
+                id: "sch-atom".into(),
+                responsibility_id: None,
+                title: "Atomic".into(),
+                schedule_type: ScheduleType::Interval,
+                interval_seconds: 60,
+                timezone: "UTC".into(),
+                next_run_at: 100,
+                misfire_policy: MisfirePolicy::RunOnce,
+                status: ScheduleStatus::Active,
+                created_at: 50,
+                updated_at: 50,
+            })
+            .unwrap();
+
+        let occ = ScheduleOccurrence {
+            id: "occ-atom-1".into(),
+            schedule_id: "sch-atom".into(),
+            scheduled_for: 100,
+            created_task_id: Some("task-atom-1".into()),
+            status: "pending".into(),
+            attempt_count: 0,
+        };
+        let task = AgentTask {
+            id: "task-atom-1".into(),
+            responsibility_id: None,
+            title: "Atomic task".into(),
+            status: TaskStatus::Pending,
+            priority: TaskPriority::Medium,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        storage
+            .record_occurrence_with_task_and_advance(&occ, &task, Some(160), ScheduleStatus::Active)
+            .unwrap();
+
+        // Duplicate attempt must fail atomically
+        let occ2 = ScheduleOccurrence { id: "occ-atom-2".into(), ..occ };
+        let task2 = AgentTask { id: "task-atom-2".into(), ..task };
+        assert!(storage
+            .record_occurrence_with_task_and_advance(&occ2, &task2, Some(160), ScheduleStatus::Active)
+            .is_err());
     }
 }

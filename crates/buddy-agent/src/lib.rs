@@ -712,6 +712,29 @@ mod tests {
         assert!(validate_schedule(&sched).is_ok());
         assert_eq!(compute_next_run_at(&sched, 1000), Some(87400));
     }
+
+    #[test]
+    fn misfire_policy_skip_vs_run_once() {
+        let mut sched = TaskSchedule {
+            id: "sch-mis".into(),
+            responsibility_id: None,
+            title: "Misfire".into(),
+            schedule_type: ScheduleType::Interval,
+            interval_seconds: 60,
+            timezone: "UTC".into(),
+            next_run_at: 100,
+            misfire_policy: MisfirePolicy::RunOnce,
+            status: ScheduleStatus::Active,
+            created_at: 0,
+            updated_at: 0,
+        };
+        // RunOnce fires for 100 and advances past now_utc (250)
+        assert_eq!(apply_misfire_policy(&sched, 250), (true, Some(310)));
+
+        // Skip does not fire for missed 100 and advances to future
+        sched.misfire_policy = MisfirePolicy::Skip;
+        assert_eq!(apply_misfire_policy(&sched, 250), (false, Some(310)));
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1461,5 +1484,17 @@ pub fn compute_next_run_at(s: &TaskSchedule, from_utc: u64) -> Option<u64> {
         ScheduleType::Interval => Some(from_utc + s.interval_seconds.max(1)),
         ScheduleType::Daily => Some(from_utc + 86_400),
         ScheduleType::Weekly => Some(from_utc + 604_800),
+    }
+}
+
+/// M7.7.4: Evaluates whether a due schedule should fire now and computes its next_run_at.
+pub fn apply_misfire_policy(s: &TaskSchedule, now_utc: u64) -> (bool, Option<u64>) {
+    if s.status != ScheduleStatus::Active || s.next_run_at > now_utc {
+        return (false, Some(s.next_run_at));
+    }
+    let next = compute_next_run_at(s, now_utc);
+    match s.misfire_policy {
+        MisfirePolicy::Skip if s.next_run_at < now_utc => (false, next),
+        _ => (true, next),
     }
 }
